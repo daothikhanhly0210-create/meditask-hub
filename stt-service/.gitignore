@@ -1,0 +1,8 @@
+# Downloaded CT2 models (large binaries)
+models/*
+!models/.gitkeep
+
+# Local environment / Python caches
+.env
+__pycache__/
+*.py[cod]

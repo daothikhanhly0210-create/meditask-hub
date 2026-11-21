@@ -1,0 +1,4 @@
+# Test-only dependencies (do NOT add these to requirements.txt)
+edge-tts
+pydub
+imageio-ffmpeg
