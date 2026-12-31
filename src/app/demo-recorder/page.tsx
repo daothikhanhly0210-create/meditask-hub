@@ -87,7 +87,10 @@ export default function DemoRecorderPage() {
     setSpeakers((prev) => {
       const next = {
         ...prev,
-        [speakerId]: { name: "", role: "", ...prev[speakerId], ...patch },
+        [speakerId]: {
+          ...(prev[speakerId] ?? { name: "", role: "" }),
+          ...patch,
+        },
       };
       try {
         localStorage.setItem("demo-speakers", JSON.stringify(next));
