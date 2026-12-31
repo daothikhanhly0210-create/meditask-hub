@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
-"""Download a CTranslate2 PhoWhisper model for the STT microservice.
+"""Download the pinned CTranslate2 PhoWhisper model for the STT service.
 
 Run standalone from any directory::
 
-    python scripts/download_model.py
+    python scripts/download_model.py          # download + verify + install
+    python scripts/download_model.py --check  # verify the installed model only
 
-The model is staged first and only moved into ``models/phowhisper-medium-ct2``
-once all required files are present, so a failed download never leaves a
-half-written model behind.
+Model identity is pinned below: exact Hugging Face repo, subfolder,
+revision (commit hash) and the SHA-256 of ``model.bin``. There is **no
+fallback**: if this exact model cannot be downloaded or fails checksum
+verification, the script exits non-zero and leaves any previously installed
+model untouched, rather than silently substituting a different model under
+the same folder name.
+
+The download is staged first and only moved into
+``models/phowhisper-small-ct2`` once every required file (including
+``tokenizer.json``, so the runtime never has to call Hugging Face) is
+present and the checksum matches.
 """
 
 from __future__ import annotations
 
-import gzip
+import argparse
+import hashlib
+import json
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Callable
 
 from huggingface_hub import snapshot_download
 
@@ -25,125 +35,158 @@ SERVICE_ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = SERVICE_ROOT / "models" / "phowhisper-small-ct2"
 STAGING_DIR = SERVICE_ROOT / "models" / ".phowhisper-staging"
 
-PRIMARY_REPO = "quocphu/PhoWhisper-ct2-FasterWhisper"
-PRIMARY_SUBFOLDER = "PhoWhisper-small-ct2-fasterWhisper"
-FALLBACK_REPO = "banhchungtuongot/phowhisper-medium-vi-telephony-ct2"
-
-# Ordered so the exact requested variant is tried first, then the same repo's
-# root, then the telephony fallback. Each entry is
-# (label, repo, snapshot_download kwargs, subfolder inside the snapshot).
-#
-# NOTE: huggingface_hub 2.x removed the ``subfolder`` argument of
-# ``snapshot_download``, so the variant is selected with ``allow_patterns`` and
-# the returned snapshot path is extended with the variant folder instead.
-ATTEMPTS: tuple[tuple[str, str, dict[str, Any], str | None], ...] = (
-    (
-        "primary variant",
-        PRIMARY_REPO,
-        {"allow_patterns": [f"{PRIMARY_SUBFOLDER}/*"]},
-        PRIMARY_SUBFOLDER,
-    ),
-    (
-        "primary root",
-        PRIMARY_REPO,
-        {
-            "allow_patterns": [
-                "model.bin",
-                "model.bin.gz",
-                "config.json",
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "special_tokens_map.json",
-                "vocabulary.json",
-                "vocabulary.txt",
-            ]
-        },
-        None,
-    ),
-    ("fallback", FALLBACK_REPO, {}, None),
+# --- Pinned model identity -------------------------------------------------
+# PhoWhisper-small (VinAI) converted to CTranslate2. To change the model,
+# update all four values together and rename MODEL_DIR to match; never let
+# the folder name claim a different model than the one inside it.
+MODEL_REPO = "quocphu/PhoWhisper-ct2-FasterWhisper"
+MODEL_SUBFOLDER = "PhoWhisper-small-ct2-fasterWhisper"
+MODEL_REVISION = "259886b7eab5b9dceebac333eb1ddc080968cb0a"
+MODEL_BIN_SHA256 = (
+    "e355a331aefac83911c6088344cb7d78e2f88718120f247d5beb47d0bf4fb807"
 )
+MODEL_BIN_SIZE = 483_546_977
 
-REQUIRED_FILE = "model.bin"
-OPTIONAL_FILES = (
+REQUIRED_FILES = (
+    "model.bin",
     "config.json",
     "tokenizer.json",
-    "tokenizer_config.json",
     "vocabulary.json",
-    "vocabulary.txt",
     "preprocessor_config.json",
 )
+IDENTITY_FILE = "MODEL_IDENTITY.json"
 
 
-def _copy_into(source: Path, destination: Path) -> None:
-    """Copy the contents of ``source`` into ``destination``."""
-    destination.mkdir(parents=True, exist_ok=True)
-    for item in source.iterdir():
-        target = destination / item.name
-        if item.is_dir():
-            shutil.copytree(item, target, dirs_exist_ok=True)
-        else:
-            shutil.copy2(item, target)
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
-def _decompress_model(directory: Path) -> None:
-    """Some CT2 repos ship the weights gzip-compressed."""
-    archive = directory / "model.bin.gz"
-    if archive.exists() and not (directory / REQUIRED_FILE).exists():
-        print("  Decompressing model.bin.gz ...", flush=True)
-        with gzip.open(archive, "rb") as src, (directory / REQUIRED_FILE).open("wb") as dst:
-            shutil.copyfileobj(src, dst, length=1024 * 1024)
+def verify_model(directory: Path) -> list[str]:
+    """Return a list of problems with ``directory``; empty means it is
+    exactly the pinned model, tokenizer included."""
+    problems: list[str] = []
+    for name in REQUIRED_FILES:
+        candidate = directory / name
+        if not candidate.is_file() or candidate.stat().st_size == 0:
+            problems.append(f"missing or empty: {name}")
+    model_bin = directory / "model.bin"
+    if model_bin.is_file() and model_bin.stat().st_size > 0:
+        if model_bin.stat().st_size != MODEL_BIN_SIZE:
+            problems.append(
+                f"model.bin size {model_bin.stat().st_size} != pinned "
+                f"{MODEL_BIN_SIZE} (a different model is installed here)"
+            )
+        elif _sha256(model_bin) != MODEL_BIN_SHA256:
+            problems.append("model.bin sha256 does not match the pinned checksum")
+    return problems
 
 
-def _validate(directory: Path) -> None:
-    """Fail unless the CT2 weights are present."""
-    model = directory / REQUIRED_FILE
-    if not model.is_file() or model.stat().st_size == 0:
-        raise RuntimeError(f"missing or empty {REQUIRED_FILE}")
-
-    missing = [name for name in OPTIONAL_FILES if not (directory / name).exists()]
-    if missing:
-        print(f"  Note: optional files not found: {', '.join(missing)}", flush=True)
+def _identity() -> dict[str, str]:
+    return {
+        "repo": MODEL_REPO,
+        "subfolder": MODEL_SUBFOLDER,
+        "revision": MODEL_REVISION,
+        "modelBinSha256": MODEL_BIN_SHA256,
+    }
 
 
-def _reset(directory: Path) -> None:
-    if directory.exists():
-        shutil.rmtree(directory)
-    directory.mkdir(parents=True, exist_ok=True)
+def _report(problems: list[str]) -> None:
+    print(
+        f"Model check FAILED for {MODEL_REPO}/{MODEL_SUBFOLDER} "
+        f"@ {MODEL_REVISION}:",
+        file=sys.stderr,
+    )
+    for problem in problems:
+        print(f"  - {problem}", file=sys.stderr)
+
+
+def download() -> int:
+    print(
+        f"Downloading pinned model {MODEL_REPO}/{MODEL_SUBFOLDER} "
+        f"@ {MODEL_REVISION} ...",
+        flush=True,
+    )
+    try:
+        cached = Path(
+            snapshot_download(
+                repo_id=MODEL_REPO,
+                revision=MODEL_REVISION,
+                allow_patterns=[f"{MODEL_SUBFOLDER}/*"],
+            )
+        ) / MODEL_SUBFOLDER
+        if not cached.is_dir():
+            raise RuntimeError(f"snapshot has no {MODEL_SUBFOLDER} folder")
+
+        if STAGING_DIR.exists():
+            shutil.rmtree(STAGING_DIR)
+        STAGING_DIR.mkdir(parents=True)
+        for name in REQUIRED_FILES:
+            source = cached / name
+            if not source.is_file():
+                raise RuntimeError(f"downloaded snapshot is missing {name}")
+            shutil.copy2(source, STAGING_DIR / name)
+        (STAGING_DIR / IDENTITY_FILE).write_text(
+            json.dumps(_identity(), indent=2) + "\n", encoding="utf-8"
+        )
+    except Exception as exc:  # noqa: BLE001 - report and fail, never fall back
+        shutil.rmtree(STAGING_DIR, ignore_errors=True)
+        print(
+            f"Download FAILED for {MODEL_REPO}/{MODEL_SUBFOLDER} "
+            f"@ {MODEL_REVISION}: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        print(
+            "No fallback model was substituted; any previously installed "
+            "model was left untouched.",
+            file=sys.stderr,
+        )
+        return 1
+
+    problems = verify_model(STAGING_DIR)
+    if problems:
+        shutil.rmtree(STAGING_DIR, ignore_errors=True)
+        _report(problems)
+        print("Staged download deleted; installed model left untouched.", file=sys.stderr)
+        return 1
+
+    if MODEL_DIR.exists():
+        shutil.rmtree(MODEL_DIR)
+    shutil.move(str(STAGING_DIR), str(MODEL_DIR))
+    print(f"Model ready at: {MODEL_DIR.resolve()}")
+    print(f"  repo:     {MODEL_REPO}/{MODEL_SUBFOLDER}")
+    print(f"  revision: {MODEL_REVISION}")
+    print(f"  sha256:   {MODEL_BIN_SHA256}")
+    return 0
+
+
+def check() -> int:
+    if not MODEL_DIR.is_dir():
+        print(f"No model installed at {MODEL_DIR}", file=sys.stderr)
+        return 1
+    problems = verify_model(MODEL_DIR)
+    if problems:
+        _report(problems)
+        return 1
+    print(f"Model OK: {MODEL_REPO}/{MODEL_SUBFOLDER} @ {MODEL_REVISION}")
+    print(f"  sha256: {MODEL_BIN_SHA256} (verified)")
+    print(f"  tokenizer.json: present in {MODEL_DIR}")
+    return 0
 
 
 def main() -> int:
-    SERVICE_ROOT.joinpath("models").mkdir(parents=True, exist_ok=True)
-
-    for label, repo_id, kwargs, subdir in ATTEMPTS:
-        print(f"Trying {label}: {repo_id} ...", flush=True)
-        try:
-            downloader: Callable[..., str] = snapshot_download
-            cached = Path(downloader(repo_id=repo_id, **kwargs))
-            if subdir:
-                cached = cached / subdir
-            print(f"  Cached at: {cached}", flush=True)
-
-            _reset(STAGING_DIR)
-            _copy_into(cached, STAGING_DIR)
-            _decompress_model(STAGING_DIR)
-            _validate(STAGING_DIR)
-        except Exception as exc:  # noqa: BLE001 - try the next source
-            print(f"  Failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            continue
-
-        if MODEL_DIR.exists():
-            shutil.rmtree(MODEL_DIR)
-        # MODEL_DIR must not exist here, otherwise shutil.move nests the
-        # staging folder inside it instead of renaming it.
-        shutil.move(str(STAGING_DIR), str(MODEL_DIR))
-
-        print(f"Model ready at: {MODEL_DIR.resolve()}", flush=True)
-        return 0
-
-    if STAGING_DIR.exists():
-        shutil.rmtree(STAGING_DIR)
-    print("Could not download a usable CT2 model from any source.", file=sys.stderr, flush=True)
-    return 1
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="verify the installed model against the pinned identity, "
+        "without downloading anything",
+    )
+    args = parser.parse_args()
+    return check() if args.check else download()
 
 
 if __name__ == "__main__":

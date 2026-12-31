@@ -5,3 +5,4 @@ python-dotenv
 numpy
 faster-whisper
 huggingface-hub
+sherpa-onnx

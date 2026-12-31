@@ -2,3 +2,5 @@
 edge-tts
 pydub
 imageio-ffmpeg
+# FastAPI TestClient (tests/test_stt_protocol.py)
+httpx

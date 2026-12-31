@@ -122,28 +122,96 @@ def read_pcm_chunks(wav_path: Path) -> list[bytes]:
     return [pcm[i : i + CHUNK_BYTES] for i in range(0, len(pcm), CHUNK_BYTES)]
 
 
-async def stream(url: str, chunks: list[bytes]) -> list[str]:
-    """Send each PCM chunk and wait for its transcript before sending the next."""
+async def stream(url: str, chunks: list[bytes], token: str = "") -> list[str]:
+    """Authenticate, stream PCM chunks, then stop and collect the tail.
+
+    Messages are dispatched by their ``type`` field from a background
+    receiver task: the server may interleave ``warning`` messages (e.g.
+    lagging) between segments at any time, so assuming one reply per chunk
+    would misread a warning as a transcript and desynchronise the test.
+    """
     transcripts: list[str] = []
     latencies: list[float] = []
     print(f"[3/3] Streaming {len(chunks)} chunk(s) to {url} ...", flush=True)
     async with websockets.connect(url, max_size=None) as ws:
-        for index, chunk in enumerate(chunks, 1):
-            started = time.perf_counter()
-            await ws.send(chunk)
-            raw = await asyncio.wait_for(ws.recv(), timeout=300)
-            payload = json.loads(raw)
-            elapsed = time.perf_counter() - started
+        segments: asyncio.Queue[dict] = asyncio.Queue()
+        done = asyncio.Event()
+        failure: list[dict] = []
 
-            if "error" in payload:
-                print(f"  [{index}] ERROR after {elapsed:.2f}s: {payload['error']}")
-                continue
+        async def receiver() -> None:
+            try:
+                async for raw in ws:
+                    payload = json.loads(raw)
+                    kind = payload.get("type")
+                    if kind == "segment":
+                        await segments.put(payload)
+                    elif kind == "warning":
+                        print(
+                            f"  [warning] code={payload.get('code')} "
+                            f"lagMs={payload.get('lagMs')}",
+                            flush=True,
+                        )
+                    elif kind == "ready":
+                        print(
+                            f"  ready: protocol={payload.get('protocol')} "
+                            f"meeting={payload.get('meetingId')}",
+                            flush=True,
+                        )
+                        await segments.put(payload)
+                    elif kind == "done":
+                        print(f"  done: {payload}", flush=True)
+                        done.set()
+                    elif kind == "error":
+                        print(f"  [error] {payload}", flush=True)
+                        failure.append(payload)
+                        done.set()
+                    else:
+                        print(f"  [unexpected] {payload}", flush=True)
+            except websockets.ConnectionClosed:
+                done.set()
 
-            text = payload.get("text", "")
-            transcripts.append(text)
-            latencies.append(elapsed)
-            rtf = elapsed / CHUNK_SECONDS
-            print(f"  [{index}] {elapsed:.2f}s (RTF {rtf:.2f}) -> {text!r}")
+        receiver_task = asyncio.create_task(receiver())
+        try:
+            if token:
+                await ws.send(json.dumps({"type": "auth", "token": token}))
+            ready = await asyncio.wait_for(segments.get(), timeout=30)
+            if ready.get("type") != "ready":
+                raise RuntimeError(f"expected ready, got: {ready}")
+
+            for index, chunk in enumerate(chunks, 1):
+                started = time.perf_counter()
+                await ws.send(chunk)
+                payload = await asyncio.wait_for(segments.get(), timeout=300)
+                elapsed = time.perf_counter() - started
+                text = payload.get("text", "")
+                transcripts.append(text)
+                latencies.append(elapsed)
+                rtf = elapsed / CHUNK_SECONDS
+                print(
+                    f"  [{index}] {elapsed:.2f}s (RTF {rtf:.2f}) "
+                    f"seq={payload.get('seq')} {payload.get('startMs')}-{payload.get('endMs')}ms "
+                    f"conf={payload.get('confidence')} -> {text!r}",
+                    flush=True,
+                )
+
+            # Ending with "stop" must flush any partial tail, then confirm
+            # done. Tail segments arrive through the same queue.
+            await ws.send(json.dumps({"type": "stop"}))
+            while not done.is_set():
+                try:
+                    payload = await asyncio.wait_for(segments.get(), timeout=1)
+                except asyncio.TimeoutError:
+                    continue
+                transcripts.append(payload.get("text", ""))
+                print(f"  [tail] -> {payload.get('text', '')!r}", flush=True)
+            while not segments.empty():
+                payload = segments.get_nowait()
+                transcripts.append(payload.get("text", ""))
+                print(f"  [tail] -> {payload.get('text', '')!r}", flush=True)
+            if failure:
+                raise RuntimeError(f"server reported an error: {failure[0]}")
+        finally:
+            receiver_task.cancel()
 
     if latencies:
         average = sum(latencies) / len(latencies)
@@ -157,6 +225,11 @@ async def stream(url: str, chunks: list[bytes]) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=DEFAULT_URL, help="WebSocket endpoint")
+    parser.add_argument(
+        "--token",
+        default="",
+        help="STT token from scripts/mint_token.py (omit only in anonymous dev mode)",
+    )
     parser.add_argument("--text", default=DEFAULT_TEXT, help="Vietnamese sentence to synthesize")
     parser.add_argument("--voice", default=DEFAULT_VOICE, help="edge-tts voice name")
     parser.add_argument(
@@ -176,7 +249,7 @@ def main() -> int:
             wav_path = synthesize_wav(args.text, args.voice, workdir)
 
         chunks = read_pcm_chunks(wav_path)
-        transcripts = asyncio.run(stream(args.url, chunks))
+        transcripts = asyncio.run(stream(args.url, chunks, token=args.token))
 
     full = " ".join(part.strip() for part in transcripts if part.strip())
     print(f"\nFULL_TRANSCRIPT: {full or '(empty)'}")

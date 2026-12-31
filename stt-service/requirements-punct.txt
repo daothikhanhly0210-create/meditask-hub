@@ -1,0 +1,6 @@
+# Optional punctuation/casing model for the sherpa engine
+# (STT_SHERPA_PUNCT_DIR). Not needed for ITN or basic casing.
+onnxruntime>=1.18
+transformers>=4.40
+sentencepiece
+tokenizers

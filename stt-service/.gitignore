@@ -3,6 +3,7 @@ models/*
 !models/.gitkeep
 
 # Local environment / Python caches
+.venv/
 .env
 __pycache__/
 *.py[cod]

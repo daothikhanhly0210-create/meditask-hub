@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +73,19 @@ def get_model() -> WhisperModel:
     return _model
 
 
+def is_model_loaded() -> bool:
+    return _model is not None
+
+
+@dataclass(frozen=True)
+class TranscriptionResult:
+    text: str
+    # 0..1, derived from the segments' average log-probability. ``None``
+    # when the model produced no segment (silence) so the UI can tell
+    # "nothing said" apart from "said, but unsure".
+    confidence: float | None = None
+
+
 def get_transcribe_lock() -> asyncio.Lock:
     """Serialize calls into the single CT2 model and keep results ordered."""
     global _lock
@@ -99,7 +114,7 @@ def is_silent(audio: np.ndarray, threshold: float = 0.01) -> bool:
 async def transcribe_chunk(
     audio_np: np.ndarray,
     initial_prompt: str | None = None,
-) -> str:
+) -> TranscriptionResult:
     """Transcribe one float32 PCM chunk without blocking the event loop.
 
     ``initial_prompt`` should be a short tail of the previous transcript, never
@@ -108,7 +123,7 @@ async def transcribe_chunk(
     """
     model = get_model()
 
-    def _run() -> str:
+    def _run() -> TranscriptionResult:
         segments, _info = model.transcribe(
             audio_np,
             language="vi",
@@ -127,6 +142,25 @@ async def transcribe_chunk(
         )
         # Iterating the lazy generator is where inference actually happens, so
         # consume it inside the worker thread as well.
-        return "".join(segment.text for segment in segments).strip()
+        texts: list[str] = []
+        weighted_logprob = 0.0
+        total_weight = 0.0
+        for segment in segments:
+            texts.append(segment.text)
+            # Weight each segment's log-probability by how long it speaks,
+            # so a long unsure stretch drags confidence down more than a
+            # short one. Fall back to character count if timings collapse.
+            weight = max(segment.end - segment.start, 0.0) or float(
+                max(len(segment.text.strip()), 1)
+            )
+            weighted_logprob += segment.avg_logprob * weight
+            total_weight += weight
+
+        confidence = None
+        if total_weight > 0:
+            confidence = min(max(math.exp(weighted_logprob / total_weight), 0.0), 1.0)
+        return TranscriptionResult(
+            text="".join(texts).strip(), confidence=confidence
+        )
 
     return await asyncio.to_thread(_run)
